@@ -49,6 +49,7 @@ from pyomo.common.errors import DeveloperError
 from pyomo.common.timing import TicTocTimer
 from pyomo.core.expr.calculus.diff_with_pyomo import reverse_ad, reverse_sd
 from pyomo.core.expr.visitor import identify_variables
+from pyomo.repn import generate_standard_repn
 
 from pyomo.contrib.sensitivity_toolbox.sens import get_dsdp
 
@@ -861,6 +862,8 @@ class DesignOfExperiments:
         init_n_samples: int = 5,
         init_seed: int = None,
         init_solver=None,
+        linking_constraints=None,
+        symmetry_breaking: bool = True,
     ):
         """
         Optimize single experiment or multiple experiments simultaneously for
@@ -910,6 +913,19 @@ class DesignOfExperiments:
             The final optimization solve always uses the primary DoE solver
             (``self.solver``). If ``init_solver = None``, initialization also uses
             ``self.solver``.
+        linking_constraints:
+            Optional callable, or list of callables, that add constraints
+            coupling the experiments (see "Linking Constraints" below). Each
+            callable has the signature ``rule(block, experiments)``, where
+            ``block`` is an empty Pyomo ``Block`` to add components to and
+            ``experiments`` is the list of experiment models (one per
+            experiment, each with the component names of the model returned
+            by ``get_labeled_model()``). Default: ``None``.
+        symmetry_breaking:
+            If ``True`` (default), constraints that order the experiments by
+            one experiment input are added when there is more than one
+            experiment (see "Symmetry Breaking" below). Pass ``False`` when
+            the experiments are not interchangeable. Default: ``True``.
 
         Notes
         -----
@@ -921,18 +937,68 @@ class DesignOfExperiments:
             not be set.
 
         Symmetry Breaking (for multiple experiments):
-            To prevent equivalent permutations of identical experiments, you must
-            mark a "primary" design variable using a Pyomo Suffix in your experiment's
-            `label_experiment()` method:
+            Interchangeable experiments give ``n_exp!`` equivalent copies of
+            every design. To remove them, the experiments are ordered by one
+            experiment input: exp[k-1].primary_var <= exp[k].primary_var for
+            k = 1, ..., n_exp-1, which can significantly reduce solve times.
+            Mark the input to order by with a Pyomo Suffix in your
+            experiment's ``label_experiment()`` method:
 
             Example::
 
                 m.sym_break_cons = pyo.Suffix(direction=pyo.Suffix.LOCAL)
                 m.sym_break_cons[m.CA[0]] = None  # Mark CA[0] as primary variable
 
-            This will add constraints: exp[k-1].primary_var <= exp[k].primary_var
-            for k = 1, ..., n_exp-1, which breaks permutation symmetry and can
-            significantly reduce solve times.
+            If no input is marked, the first experiment input is used. Only
+            one input orders the experiments: this already removes all the
+            copies, and ordering a second input as well would exclude valid
+            designs. The ordering constraints stay active in the
+            initialization solve, so give the starting designs in ascending
+            order of the primary variable; otherwise that solve is
+            infeasible.
+
+            The ordering is only valid for interchangeable experiments. Pass
+            ``symmetry_breaking=False`` when the experiments differ (e.g.,
+            different models or measurements in the ``experiment`` list) or
+            when a linking constraint does not treat all experiments alike.
+
+        Linking Constraints (for multiple experiments):
+            Constraints that couple the experiments, e.g., a shared resource
+            budget or a setting that must be the same in every experiment,
+            are added by the ``linking_constraints`` callable(s)::
+
+                def link(b, exps):
+                    # resource budget over all experiments
+                    b.budget = pyo.Constraint(
+                        expr=sum(e.CA[0] for e in exps) <= 100
+                    )
+                    # same temperature in every experiment
+                    b.same_T = pyo.Constraint(
+                        range(1, len(exps)),
+                        rule=lambda b, k: exps[k].T[0] == exps[0].T[0],
+                    )
+
+                doe.optimize_experiments(n_exp=3, linking_constraints=link)
+
+            The constraints are placed on the ``linking_cons`` block of each
+            parameter scenario and are reported in the results. They are
+            inactive during the initialization solve (the experiment inputs
+            are fixed there), so a starting design that violates them only
+            produces a warning. A linking constraint on state variables
+            holds at the nominal parameter values only.
+
+            An input that a linking constraint sets equal in two experiments
+            cannot order them. If that input is marked in ``sym_break_cons``,
+            an error is raised; if it would have been chosen automatically,
+            the next experiment input is used instead. Only an equality
+            between the same input of two experiments is recognized, not one
+            imposed indirectly (e.g., through a third variable).
+
+            LHS initialization keeps only combinations that satisfy the
+            linking constraints when these involve experiment inputs alone;
+            candidates are assigned to experiments in arbitrary order, so
+            this screen is meant for constraints that are symmetric in the
+            experiments (sums, equalities).
 
         LHS Initialization (init_method="latin_hypercube_sampling"):
             Each dimension of the experiment inputs is sampled independently
@@ -962,6 +1028,12 @@ class DesignOfExperiments:
             )
 
         n_exp, _template_mode = self._resolve_n_exp_and_mode(n_exp=n_exp)
+        linking_rules = self._resolve_linking_constraint_rules(linking_constraints)
+        if not isinstance(symmetry_breaking, (bool, np.bool_)):
+            raise ValueError(
+                "``symmetry_breaking`` must be True or False. "
+                f"Got {symmetry_breaking!r}."
+            )
         resolved_init_method, resolved_init_solver = (
             self._resolve_optimize_experiments_initialization(
                 init_method=init_method,
@@ -987,7 +1059,7 @@ class DesignOfExperiments:
         self.model.param_scenario_blocks = pyo.Block(range(n_param_scenarios))
 
         symmetry_breaking_info = {
-            "enabled": n_exp > 1,
+            "enabled": bool(symmetry_breaking) and n_exp > 1,
             "variable": None,
             "source": None,
         }
@@ -1004,12 +1076,19 @@ class DesignOfExperiments:
                 n_exp=n_exp,
                 template_mode=_template_mode,
             )
-            self._add_symmetry_breaking_constraints(
+            self._add_linking_constraints(
                 n_param_scenarios=n_param_scenarios,
                 n_exp=n_exp,
-                symmetry_breaking_info=symmetry_breaking_info,
-                diagnostics_warnings=diagnostics_warnings,
+                linking_rules=linking_rules,
             )
+            if symmetry_breaking_info["enabled"]:
+                self._add_symmetry_breaking_constraints(
+                    n_param_scenarios=n_param_scenarios,
+                    n_exp=n_exp,
+                    symmetry_breaking_info=symmetry_breaking_info,
+                    diagnostics_warnings=diagnostics_warnings,
+                    excluded_variables=self._get_inputs_linked_equal(n_exp),
+                )
 
             self.create_multi_experiment_objective_function(self.model)
             build_time = sp_timer.toc(msg=None)
@@ -1031,6 +1110,10 @@ class DesignOfExperiments:
             sp_timer.tic(msg=None)
             initialization_time = self._run_square_initialization_solve(
                 n_param_scenarios=n_param_scenarios, n_exp=n_exp, timer=sp_timer
+            )
+            self._warn_if_linking_constraints_violated(
+                n_param_scenarios=n_param_scenarios,
+                diagnostics_warnings=diagnostics_warnings,
             )
 
             parameter_names = (
@@ -1214,12 +1297,202 @@ class DesignOfExperiments:
                             f"experiment 0 and {cur_val} in experiment {k}."
                         )
 
-    def _add_symmetry_breaking_constraints(
-        self, n_param_scenarios, n_exp, symmetry_breaking_info, diagnostics_warnings
+    @staticmethod
+    def _resolve_linking_constraint_rules(linking_constraints):
+        """Normalize the ``linking_constraints`` argument to a list of callables."""
+        if linking_constraints is None:
+            return []
+        if callable(linking_constraints):
+            return [linking_constraints]
+        if isinstance(linking_constraints, (list, tuple)) and all(
+            callable(rule) for rule in linking_constraints
+        ):
+            return list(linking_constraints)
+        raise ValueError(
+            "``linking_constraints`` must be None, a callable with signature "
+            "``rule(block, experiments)``, or a list of such callables."
+        )
+
+    def _add_linking_constraints(self, n_param_scenarios, n_exp, linking_rules):
+        """
+        Call the user's ``linking_constraints`` callables to add the
+        constraints that couple the experiments of each parameter scenario
+        to its ``linking_cons`` block.
+        """
+        if not linking_rules:
+            return
+        for s in range(n_param_scenarios):
+            scenario = self.model.param_scenario_blocks[s]
+            # The experiment inputs (and the model the user labeled) live on
+            # the base scenario block of each experiment.
+            exps = [scenario.exp_blocks[k].fd_scenario_blocks[0] for k in range(n_exp)]
+            block = scenario.linking_cons = pyo.Block()
+            for rule in linking_rules:
+                rule(block, list(exps))
+
+            n_linking = len(self._get_linking_constraints(scenario))
+            if n_linking == 0:
+                self.logger.warning(
+                    f"Scenario {s}: linking constraints were requested, but "
+                    "none were added to the model."
+                )
+            else:
+                self.logger.info(
+                    f"Added {n_linking} linking constraints for scenario {s}."
+                )
+
+    def _get_inputs_linked_equal(self, n_exp):
+        """
+        Experiment inputs that a linking constraint forces to the same value
+        in two experiments. Such an input cannot order the experiments.
+
+        Only an equality that reduces to ``a*x - a*y == 0``, with ``x`` and
+        ``y`` the same input of two experiments, is recognized. An equality
+        imposed indirectly (e.g., through a third variable) is not.
+
+        Returns
+        -------
+        ComponentSet
+            The inputs found, as components of the first experiment block.
+        """
+        linked_equal = ComponentSet()
+        scenario = self.model.param_scenario_blocks[0]
+        equalities = [
+            con for con in self._get_linking_constraints(scenario) if con.equality
+        ]
+        if not equalities:
+            return linked_equal
+
+        exps = [scenario.exp_blocks[k].fd_scenario_blocks[0] for k in range(n_exp)]
+        # Input variable of any experiment -> (same input of experiment 0, k)
+        input_of = ComponentMap()
+        for inp in exps[0].experiment_inputs:
+            cuid = pyo.ComponentUID(inp, context=exps[0])
+            for k, exp in enumerate(exps):
+                var = cuid.find_component_on(exp)
+                if var is not None:
+                    input_of[var] = (inp, k)
+
+        # A fixed variable is a constant in the standard form, so the inputs
+        # must be free while the constraints are inspected.
+        fixed_inputs = [var for var in input_of if var.fixed]
+        for var in fixed_inputs:
+            var.unfix()
+        try:
+            for con in equalities:
+                repn = generate_standard_repn(con.body, quadratic=False)
+                if not repn.is_linear() or len(repn.linear_vars) != 2:
+                    continue
+                var_a, var_b = repn.linear_vars
+                coef_a, coef_b = repn.linear_coefs
+                if var_a not in input_of or var_b not in input_of:
+                    continue
+                (inp_a, k_a), (inp_b, k_b) = input_of[var_a], input_of[var_b]
+                if inp_a is not inp_b or k_a == k_b or coef_a == 0:
+                    continue
+                if math.isclose(coef_a, -coef_b, rel_tol=1e-12) and math.isclose(
+                    repn.constant,
+                    pyo.value(con.upper),
+                    rel_tol=1e-12,
+                    abs_tol=1e-12 * abs(coef_a),
+                ):
+                    linked_equal.add(inp_a)
+        finally:
+            for var in fixed_inputs:
+                var.fix()
+        return linked_equal
+
+    @staticmethod
+    def _get_linking_constraints(scenario):
+        """Active linking constraints of a parameter-scenario block."""
+        block = scenario.component("linking_cons")
+        if block is None:
+            return []
+        return list(
+            block.component_data_objects(pyo.Constraint, active=True, descend_into=True)
+        )
+
+    def _get_linking_constraint_values(self, scenario):
+        """
+        Name, bounds, and current body value of each linking constraint of
+        a parameter-scenario block.
+        """
+        block = scenario.component("linking_cons")
+        values = []
+        for con in self._get_linking_constraints(scenario):
+            body = pyo.value(con.body, exception=False)
+            values.append(
+                {
+                    "name": con.getname(fully_qualified=True, relative_to=block),
+                    "lower_bound": con.lb,
+                    "upper_bound": con.ub,
+                    "value": None if body is None else float(body),
+                }
+            )
+        return values
+
+    @staticmethod
+    def _linking_constraint_violation(lower, upper, value, tol=1e-6):
+        """Violation of ``lower <= value <= upper`` beyond a relative tolerance,
+        or 0.0 if it is satisfied."""
+        violation = 0.0
+        if lower is not None and lower - value > tol * max(1.0, abs(lower)):
+            violation = lower - value
+        if upper is not None and value - upper > tol * max(1.0, abs(upper)):
+            violation = max(violation, value - upper)
+        return violation
+
+    def _warn_if_linking_constraints_violated(
+        self, n_param_scenarios, diagnostics_warnings
     ):
-        """Add optional experiment-ordering constraints for permutation symmetry."""
+        """Warn when the initial design violates a linking constraint."""
+        for s in range(n_param_scenarios):
+            for entry in self._get_linking_constraint_values(
+                self.model.param_scenario_blocks[s]
+            ):
+                if entry["value"] is None:
+                    continue
+                violation = self._linking_constraint_violation(
+                    entry["lower_bound"], entry["upper_bound"], entry["value"]
+                )
+                if violation > 0:
+                    warning_msg = (
+                        f"The initial design violates linking constraint "
+                        f"'{entry['name']}' by {violation:.3g} (scenario {s}). "
+                        "The optimization starts from an infeasible point."
+                    )
+                    self.logger.warning(warning_msg)
+                    diagnostics_warnings.append(warning_msg)
+
+    def _set_linking_constraints_active(self, n_param_scenarios, active):
+        """Activate or deactivate the linking-constraint block of every scenario."""
+        for s in range(n_param_scenarios):
+            block = self.model.param_scenario_blocks[s].component("linking_cons")
+            if block is None:
+                continue
+            if active:
+                block.activate()
+            else:
+                block.deactivate()
+
+    def _add_symmetry_breaking_constraints(
+        self,
+        n_param_scenarios,
+        n_exp,
+        symmetry_breaking_info,
+        diagnostics_warnings,
+        excluded_variables=None,
+    ):
+        """Add optional experiment-ordering constraints for permutation symmetry.
+
+        ``excluded_variables``: experiment inputs of the first experiment
+        block that a linking constraint sets equal in two experiments and
+        that therefore cannot order them.
+        """
         if n_exp <= 1:
             return
+        if excluded_variables is None:
+            excluded_variables = ComponentSet()
 
         first_exp_block = (
             self.model.param_scenario_blocks[0].exp_blocks[0].fd_scenario_blocks[0]
@@ -1247,6 +1520,14 @@ class DesignOfExperiments:
                     "experiment input variable. "
                     f"Got non-input variable '{sym_break_var.local_name}'."
                 )
+            if sym_break_var in excluded_variables:
+                raise ValueError(
+                    f"Variable '{sym_break_var.local_name}' is selected in "
+                    "``sym_break_cons``, but a linking constraint sets it equal "
+                    "in two experiments, so it cannot order them. Select "
+                    "another experiment input in ``sym_break_cons``, or pass "
+                    "``symmetry_breaking=False``."
+                )
             symmetry_breaking_info["variable"] = sym_break_var.local_name
             symmetry_breaking_info["source"] = "user"
             self.logger.info(
@@ -1254,12 +1535,35 @@ class DesignOfExperiments:
                 "symmetry breaking."
             )
         else:
-            sym_break_var = next(iter(first_exp_block.experiment_inputs))
+            sym_break_var = next(
+                (
+                    inp
+                    for inp in first_exp_block.experiment_inputs
+                    if inp not in excluded_variables
+                ),
+                None,
+            )
+            if sym_break_var is None:
+                warning_msg = (
+                    "The linking constraints set every experiment input equal "
+                    "in two experiments, so no symmetry breaking constraints "
+                    "were added."
+                )
+                self.logger.warning(warning_msg)
+                diagnostics_warnings.append(warning_msg)
+                return
             symmetry_breaking_info["variable"] = sym_break_var.local_name
             symmetry_breaking_info["source"] = "auto"
+            which_input = "the first experiment input"
+            if excluded_variables:
+                # inputs before this one are set equal by a linking constraint
+                which_input = (
+                    "the first experiment input that the linking constraints "
+                    "do not set equal in two experiments,"
+                )
             self.logger.warning(
-                "No symmetry breaking variable specified. Automatically using the first "
-                f"experiment input '{sym_break_var.local_name}' for ordering constraints. "
+                "No symmetry breaking variable specified. Automatically using "
+                f"{which_input} '{sym_break_var.local_name}' for ordering constraints. "
                 "To specify a different variable, add: "
                 "m.sym_break_cons = pyo.Suffix(direction=pyo.Suffix.LOCAL); "
                 "m.sym_break_cons[m.your_variable] = None"
@@ -1338,6 +1642,10 @@ class DesignOfExperiments:
         for s in range(n_param_scenarios):
             if hasattr(self.model.param_scenario_blocks[s], "obj_cons"):
                 self.model.param_scenario_blocks[s].obj_cons.deactivate()
+        # With the experiment inputs fixed, linking constraints have no free
+        # variables: they would make the square solve over-determined or, if
+        # the starting design violates them, infeasible.
+        self._set_linking_constraints_active(n_param_scenarios, active=False)
 
         self._set_experiment_inputs_fixed(
             n_param_scenarios=n_param_scenarios, n_exp=n_exp, fixed=True
@@ -1357,6 +1665,7 @@ class DesignOfExperiments:
         self._set_experiment_inputs_fixed(
             n_param_scenarios=n_param_scenarios, n_exp=n_exp, fixed=False
         )
+        self._set_linking_constraints_active(n_param_scenarios, active=True)
         self.model.objective.activate()
         for s in range(n_param_scenarios):
             if hasattr(self.model.param_scenario_blocks[s], "obj_cons"):
@@ -1497,6 +1806,7 @@ class DesignOfExperiments:
                     "log10_e_opt": log10_e_opt,
                     "log10_me_opt": log10_me_opt,
                 },
+                "linking_constraints": self._get_linking_constraint_values(scenario),
                 "experiments": [],
             }
             for k in range(n_exp):
@@ -1596,6 +1906,7 @@ class DesignOfExperiments:
                 ),
                 "time_s": lhs_details.get("elapsed_total_s"),
                 "timed_out": lhs_details.get("timed_out"),
+                "satisfies_linking_constraints": lhs_details.get("linking_feasible"),
                 "selected_initial_designs": (
                     best_initial_points
                     if resolved_init_method
@@ -1606,6 +1917,7 @@ class DesignOfExperiments:
                 "best_initial_objective_value_log10": lhs_details.get("best_obj_log10"),
             },
             "experiment_ordering": {
+                "enabled": symmetry_breaking_info["enabled"],
                 "design_variable": symmetry_breaking_info["variable"],
                 "chosen_by": symmetry_breaking_info["source"],
             },
@@ -1863,6 +2175,52 @@ class DesignOfExperiments:
 
         return fim
 
+    def _make_lhs_linking_check(self, n_exp):
+        """
+        Return a function ``check(points)`` that tells whether assigning the
+        candidate designs ``points`` (one per experiment) satisfies the
+        linking constraints, or ``None`` when there are no linking
+        constraints or they cannot be evaluated from the experiment inputs
+        alone (e.g., they involve state variables).
+
+        ``check`` overwrites the values of the experiment inputs of the model.
+        """
+        scenario = self.model.param_scenario_blocks[0]
+        constraints = self._get_linking_constraints(scenario)
+        if not constraints:
+            return None
+
+        input_vars = [
+            self._get_experiment_input_vars(scenario.exp_blocks[k])
+            for k in range(n_exp)
+        ]
+        known_vars = ComponentSet(var for exp_vars in input_vars for var in exp_vars)
+        for con in constraints:
+            if any(
+                var not in known_vars
+                for var in identify_variables(con.body, include_fixed=False)
+            ):
+                self.logger.warning(
+                    f"Linking constraint '{con.name}' involves variables that "
+                    "are not experiment inputs, so LHS initialization does not "
+                    "account for the linking constraints."
+                )
+                return None
+
+        def check(points):
+            for exp_vars, point in zip(input_vars, points):
+                for var, val in zip(exp_vars, point):
+                    var.set_value(val)
+            return all(
+                self._linking_constraint_violation(
+                    con.lb, con.ub, pyo.value(con.body), tol=1e-8
+                )
+                == 0
+                for con in constraints
+            )
+
+        return check
+
     def _lhs_initialize_experiments(self, lhs_n_samples, lhs_seed, n_exp):
         """
         Use per-dimension Latin Hypercube Sampling to identify a good initial
@@ -2004,6 +2362,11 @@ class DesignOfExperiments:
         best_obj = -np.inf if is_maximize else np.inf
         best_combo = None
         _score_obj = DesignOfExperiments._evaluate_objective_for_option
+        # With linking constraints, a combination must also satisfy them. The
+        # best combination ignoring them is kept as a fallback.
+        linking_check = self._make_lhs_linking_check(n_exp)
+        best_unlinked_obj = best_obj
+        best_unlinked_combo = None
 
         for combo in combinations(range(n_candidates), n_exp):
             if n_exp == 2:
@@ -2014,7 +2377,21 @@ class DesignOfExperiments:
                 for idx in combo:
                     fim_total = fim_total + candidate_fims[idx]
             obj_val = _score_obj(fim_total, _obj_option)
-            if is_maximize:
+            if linking_check is not None:
+                if (
+                    obj_val > best_unlinked_obj
+                    if is_maximize
+                    else obj_val < best_unlinked_obj
+                ):
+                    best_unlinked_obj = obj_val
+                    best_unlinked_combo = combo
+                # Scored first: the feasibility check is the expensive part
+                if (
+                    obj_val > best_obj if is_maximize else obj_val < best_obj
+                ) and linking_check([candidate_points[i] for i in combo]):
+                    best_obj = obj_val
+                    best_combo = combo
+            elif is_maximize:
                 if obj_val > best_obj:
                     best_obj = obj_val
                     best_combo = combo
@@ -2024,6 +2401,19 @@ class DesignOfExperiments:
                     best_combo = combo
 
         combo_time = combo_timer.toc(None)
+
+        linking_feasible = None
+        if linking_check is not None:
+            linking_feasible = best_combo is not None
+            if not linking_feasible and best_unlinked_combo is not None:
+                self.logger.warning(
+                    "LHS: no combination of candidate designs satisfies the "
+                    "linking constraints. Using the best combination found "
+                    "without them; the optimization starts from an infeasible "
+                    "point. Consider increasing ``init_n_samples``."
+                )
+                best_obj = best_unlinked_obj
+                best_combo = best_unlinked_combo
 
         if best_combo is None:
             self.logger.warning(
@@ -2066,6 +2456,7 @@ class DesignOfExperiments:
             "elapsed_combo_scoring_s": combo_time,
             "elapsed_total_s": sampling_time + fim_eval_time + combo_time,
             "timed_out": timed_out,
+            "linking_feasible": linking_feasible,
             "best_obj": best_obj,
             "best_obj_log10": best_obj_log10,
         }

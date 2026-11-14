@@ -27,6 +27,7 @@ if matplotlib_available:
     matplotlib.use("Agg")
 
 from pyomo.common.fileutils import this_file_dir
+from pyomo.core.expr.visitor import identify_variables
 import pyomo.common.unittest as unittest
 from pyomo.contrib.doe.utils import _SMALL_TOLERANCE_DEFINITENESS
 
@@ -46,6 +47,7 @@ if scipy_available:
     from pyomo.contrib.doe.tests.experiment_class_example_flags import (
         RooneyBieglerExperimentBad,
         RooneyBieglerMultiExperiment,
+        RooneyBieglerMultiInputExperimentFlag,
     )
     from pyomo.contrib.parmest.examples.rooney_biegler.rooney_biegler import (
         RooneyBieglerExperiment,
@@ -1531,6 +1533,406 @@ class TestOptimizeExperimentsAlgorithm(unittest.TestCase):
         self.assertAlmostEqual(
             pyo.value(scenario_block.obj_cons.determinant), expected_det, places=6
         )
+
+    # Linking constraints (constraints that couple the experiments)
+    @staticmethod
+    def _hour_budget_rule(b, exps):
+        b.budget = pyo.Constraint(expr=sum(e.hour for e in exps) <= 8)
+
+    @staticmethod
+    def _rooney_biegler_log10_det(hours, prior=0.0):
+        # Closed-form FIM of the Rooney-Biegler model at the default
+        # parameters (asymptote 15, rate constant 0.5, sigma 0.1).
+        jac = np.array(
+            [[1 - np.exp(-0.5 * h), 15 * h * np.exp(-0.5 * h)] for h in hours]
+        )
+        return np.linalg.slogdet(jac.T @ jac / 0.1**2 + prior)[1] / np.log(10)
+
+    def _best_hours_on_grid(self, feasible, prior=0.0):
+        grid = np.arange(1.0, 10.0 + 1e-9, 0.02)
+        return max(
+            (self._rooney_biegler_log10_det((h0, h1), prior), h0, h1)
+            for h0 in grid
+            for h1 in grid
+            if h0 <= h1 and feasible(h0, h1)
+        )
+
+    def test_optimize_experiments_linking_callback_matches_grid_search(self):
+        # A budget on the total hours, sum(hour) <= 8, cuts off the
+        # unconstrained D-optimal design (1.93, 10). The constrained optimum
+        # is checked against a closed-form grid search.
+        ref_obj, ref_h0, ref_h1 = self._best_hours_on_grid(
+            lambda h0, h1: h0 + h1 <= 8 + 1e-9
+        )
+        doe = DesignOfExperiments(
+            experiment=[
+                RooneyBieglerMultiExperiment(hour=3.0, y=8.3),
+                RooneyBieglerMultiExperiment(hour=9.0, y=10.3),
+            ],
+            objective_option="determinant",
+            step=1e-2,
+            solver=make_ipopt_solver(),
+        )
+        with self.assertLogs("pyomo.contrib.doe.doe", level="WARNING") as cm:
+            doe.optimize_experiments(linking_constraints=self._hour_budget_rule)
+
+        # the start (3, 9) violates the budget: reported, not an error
+        self.assertTrue(any("violates linking constraint" in m for m in cm.output))
+        self.assertTrue(
+            any(
+                "violates linking constraint 'budget'" in w
+                for w in doe.results["warnings"]
+            )
+        )
+
+        scenario = _optimize_experiments_param_scenario(doe.results)
+        hours = [exp["design"][0] for exp in scenario["experiments"]]
+        self.assertStructuredAlmostEqual(hours, [1.48203, 6.51797], abstol=1e-3)
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_d_opt"], 5.82995, places=3
+        )
+        self.assertAlmostEqual(sum(hours), 8.0, places=5)
+        # the hardcoded optimum agrees with an independent grid search
+        self.assertStructuredAlmostEqual(hours, [ref_h0, ref_h1], abstol=2e-2)
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_d_opt"], ref_obj, places=3
+        )
+
+        (linking,) = scenario["linking_constraints"]
+        self.assertEqual(linking["name"], "budget")
+        self.assertIsNone(linking["lower_bound"])
+        self.assertEqual(linking["upper_bound"], 8)
+        self.assertAlmostEqual(linking["value"], sum(hours), places=8)
+
+        # active again after the initialization solve
+        linking_block = doe.model.param_scenario_blocks[0].linking_cons
+        self.assertTrue(linking_block.active)
+        self.assertTrue(linking_block.budget.active)
+
+    def test_optimize_experiments_linking_callback_list(self):
+        # Two callables in a list: the budget sum(hour) <= 8 and a minimum
+        # gap of 6 between the two hours. Both are active at the optimum
+        # (1, 7); the start (2, 5) violates only the gap.
+        def _min_gap(b, exps):
+            b.gap = pyo.Constraint(expr=exps[1].hour - exps[0].hour >= 6)
+
+        doe = DesignOfExperiments(
+            experiment=[
+                RooneyBieglerMultiExperiment(hour=2.0, y=8.3),
+                RooneyBieglerMultiExperiment(hour=5.0, y=10.3),
+            ],
+            objective_option="determinant",
+            step=1e-2,
+            solver=make_ipopt_solver(),
+        )
+        doe.optimize_experiments(linking_constraints=[self._hour_budget_rule, _min_gap])
+
+        warnings = [w for w in doe.results["warnings"] if "violates linking" in w]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("violates linking constraint 'gap' by 3", warnings[0])
+
+        scenario = _optimize_experiments_param_scenario(doe.results)
+        hours = [exp["design"][0] for exp in scenario["experiments"]]
+        self.assertStructuredAlmostEqual(hours, [1.0, 7.0], abstol=1e-4)
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_d_opt"], 5.75881, places=3
+        )
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_d_opt"],
+            self._rooney_biegler_log10_det(hours),
+            places=3,
+        )
+
+        budget, gap = scenario["linking_constraints"]
+        self.assertEqual(
+            (budget["name"], budget["lower_bound"], budget["upper_bound"]),
+            ("budget", None, 8),
+        )
+        self.assertAlmostEqual(budget["value"], 8.0, places=5)
+        self.assertEqual(
+            (gap["name"], gap["lower_bound"], gap["upper_bound"]), ("gap", 6, None)
+        )
+        self.assertAlmostEqual(gap["value"], 6.0, places=5)
+
+    _two_input_prior_FIM = np.array(
+        [[15.48181217, 357.97684273], [357.97684273, 8277.28811613]]
+    )
+
+    def _make_two_input_doe(self, sym_break_flag=0):
+        # Inputs ``hour`` and ``temp``; without a ``sym_break_cons`` marker
+        # the first input, ``hour``, orders the experiments.
+        return DesignOfExperiments(
+            experiment=[
+                RooneyBieglerMultiInputExperimentFlag(
+                    hour=hour, sym_break_flag=sym_break_flag
+                )
+                for hour in (1.5, 3.5)
+            ],
+            objective_option="determinant",
+            step=1e-2,
+            solver=make_ipopt_solver(),
+            prior_FIM=self._two_input_prior_FIM,
+        )
+
+    def test_optimize_experiments_linking_equality_moves_ordering_variable(self):
+        # An equality on ``hour`` forces one hour for both experiments (the
+        # free design is (2.02, 10)). ``hour`` can then not order the
+        # experiments, so the automatic choice moves to ``temp``. The
+        # equality is recognized however it is written.
+        rules = {
+            "plain": lambda b, exps: exps[1].hour == exps[0].hour,
+            "scaled": lambda b, exps: 3 * exps[0].hour - 3 * exps[1].hour == 0,
+            "shifted": lambda b, exps: exps[1].hour + 2 == exps[0].hour + 2,
+        }
+        for name, expr in rules.items():
+            with self.subTest(form=name):
+
+                def _same_hour(b, exps, expr=expr):
+                    b.same_hour = pyo.Constraint(expr=expr(b, exps))
+
+                doe = self._make_two_input_doe()
+                doe.optimize_experiments(linking_constraints=_same_hour)
+
+                self.assertEqual(
+                    doe.results["experiment_ordering"],
+                    {"enabled": True, "design_variable": "temp", "chosen_by": "auto"},
+                )
+                scenario_block = doe.model.param_scenario_blocks[0]
+                ordering = scenario_block.symmetry_breaking_s0_exp1
+                self.assertEqual(
+                    [v.local_name for v in identify_variables(ordering.body)],
+                    ["temp", "temp"],
+                )
+
+                scenario = _optimize_experiments_param_scenario(doe.results)
+                hours = [exp["design"][0] for exp in scenario["experiments"]]
+                self.assertStructuredAlmostEqual(hours, [10.0, 10.0], abstol=1e-4)
+                self.assertAlmostEqual(
+                    scenario["quality_metrics"]["log10_d_opt"], 6.17394, places=3
+                )
+                self.assertAlmostEqual(
+                    scenario["quality_metrics"]["log10_d_opt"],
+                    self._rooney_biegler_log10_det(hours, self._two_input_prior_FIM),
+                    places=3,
+                )
+                (linking,) = scenario["linking_constraints"]
+                self.assertEqual(linking["name"], "same_hour")
+                self.assertAlmostEqual(linking["value"], linking["upper_bound"])
+
+    def test_optimize_experiments_unrecognized_links_keep_ordering_variable(self):
+        # Only an equality between the same input of two experiments stops
+        # that input from ordering them: an offset, an inequality, or an
+        # equality between different inputs does not.
+        rules = {
+            "offset": lambda b, exps: exps[1].hour == exps[0].hour + 2,
+            "inequality": lambda b, exps: exps[1].hour - exps[0].hour >= 0,
+            "other input": lambda b, exps: exps[1].temp == exps[0].temp,
+            "mixed inputs": lambda b, exps: 100 * exps[1].hour == exps[0].temp,
+        }
+        for name, expr in rules.items():
+            with self.subTest(form=name):
+
+                def _link(b, exps, expr=expr):
+                    b.link = pyo.Constraint(expr=expr(b, exps))
+
+                doe = self._make_two_input_doe()
+                doe.optimize_experiments(linking_constraints=_link)
+                self.assertEqual(
+                    doe.results["experiment_ordering"],
+                    {"enabled": True, "design_variable": "hour", "chosen_by": "auto"},
+                )
+
+        # the offset keeps the two hours 2 apart: (8, 10) is optimal
+        doe = self._make_two_input_doe()
+        doe.optimize_experiments(
+            linking_constraints=lambda b, exps: setattr(
+                b, "link", pyo.Constraint(expr=exps[1].hour == exps[0].hour + 2)
+            )
+        )
+        scenario = _optimize_experiments_param_scenario(doe.results)
+        hours = [exp["design"][0] for exp in scenario["experiments"]]
+        self.assertStructuredAlmostEqual(hours, [8.0, 10.0], abstol=1e-4)
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_d_opt"], 6.14957, places=3
+        )
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_d_opt"],
+            self._rooney_biegler_log10_det(hours, self._two_input_prior_FIM),
+            places=3,
+        )
+
+    def test_optimize_experiments_symmetry_breaking_false(self):
+        # Without ordering constraints the experiments keep the descending
+        # order of the start (9, 3), which the ordering hour[0] <= hour[1]
+        # would exclude, and reach the same D-optimal design (1.93, 10).
+        def _make():
+            return DesignOfExperiments(
+                experiment=[
+                    RooneyBieglerMultiExperiment(hour=9.0, y=10.3),
+                    RooneyBieglerMultiExperiment(hour=3.0, y=8.3),
+                ],
+                objective_option="determinant",
+                step=1e-2,
+                solver=make_ipopt_solver(),
+            )
+
+        doe = _make()
+        doe.optimize_experiments(symmetry_breaking=False)
+
+        self.assertEqual(
+            doe.results["experiment_ordering"],
+            {"enabled": False, "design_variable": None, "chosen_by": None},
+        )
+        scenario_block = doe.model.param_scenario_blocks[0]
+        self.assertIsNone(scenario_block.component("symmetry_breaking_s0_exp1"))
+        self.assertFalse(any("symmetry" in w for w in doe.results["warnings"]))
+
+        scenario = _optimize_experiments_param_scenario(doe.results)
+        hours = [exp["design"][0] for exp in scenario["experiments"]]
+        self.assertStructuredAlmostEqual(hours, [10.0, 1.93220], abstol=1e-3)
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_d_opt"], 6.02815, places=3
+        )
+
+        # with a budget, the mirrored design of the ordered solve (1.48, 6.52)
+        doe = DesignOfExperiments(
+            experiment=[
+                RooneyBieglerMultiExperiment(hour=5.0, y=10.3),
+                RooneyBieglerMultiExperiment(hour=2.0, y=8.3),
+            ],
+            objective_option="determinant",
+            step=1e-2,
+            solver=make_ipopt_solver(),
+        )
+        doe.optimize_experiments(
+            symmetry_breaking=False, linking_constraints=self._hour_budget_rule
+        )
+        scenario = _optimize_experiments_param_scenario(doe.results)
+        hours = [exp["design"][0] for exp in scenario["experiments"]]
+        self.assertStructuredAlmostEqual(hours, [6.51797, 1.48203], abstol=1e-3)
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_d_opt"], 5.82995, places=3
+        )
+
+        # default: ordering constraints are added and reported
+        ordered = DesignOfExperiments(
+            experiment=[
+                RooneyBieglerMultiExperiment(hour=3.0, y=8.3),
+                RooneyBieglerMultiExperiment(hour=9.0, y=10.3),
+            ],
+            objective_option="determinant",
+            step=1e-2,
+            solver=make_ipopt_solver(),
+        )
+        ordered.optimize_experiments()
+        self.assertEqual(
+            ordered.results["experiment_ordering"],
+            {"enabled": True, "design_variable": "hour", "chosen_by": "user"},
+        )
+        self.assertIsNotNone(
+            ordered.model.param_scenario_blocks[0].component(
+                "symmetry_breaking_s0_exp1"
+            )
+        )
+        scenario = _optimize_experiments_param_scenario(ordered.results)
+        hours = [exp["design"][0] for exp in scenario["experiments"]]
+        self.assertStructuredAlmostEqual(hours, [1.93220, 10.0], abstol=1e-3)
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_d_opt"], 6.02815, places=3
+        )
+
+    def test_optimize_experiments_lhs_respects_linking_constraints(self):
+        # LHS initialization keeps only combinations within the budget.
+        doe = self._make_template_doe("determinant")
+        doe.optimize_experiments(
+            n_exp=2,
+            init_method="latin_hypercube_sampling",
+            init_n_samples=6,
+            init_seed=3,
+            linking_constraints=self._hour_budget_rule,
+        )
+        init = doe.results["initialization"]
+        self.assertTrue(init["satisfies_linking_constraints"])
+        self.assertLessEqual(sum(pt[0] for pt in init["selected_initial_designs"]), 8)
+
+        ref_obj, _, _ = self._best_hours_on_grid(lambda h0, h1: h0 + h1 <= 8 + 1e-9)
+        scenario = _optimize_experiments_param_scenario(doe.results)
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_d_opt"], ref_obj, places=3
+        )
+
+    def test_lhs_initialize_experiments_linking_matches_bruteforce(self):
+        # The LHS choice under a budget equals the best feasible combination
+        # of the candidates of the unconstrained run (same seed).
+        n_exp, lhs_n_samples, lhs_seed = 2, 6, 11
+
+        free = self._make_template_doe("determinant")
+        self._build_template_model_for_multi_experiment(free, n_exp=n_exp)
+        free_points, free_diag = free._lhs_initialize_experiments(
+            lhs_n_samples=lhs_n_samples, lhs_seed=lhs_seed, n_exp=n_exp
+        )
+        self.assertIsNone(free_diag["linking_feasible"])
+        self.assertGreater(sum(pt[0] for pt in free_points), 8)
+
+        doe = self._make_template_doe("determinant")
+        self._build_template_model_for_multi_experiment(doe, n_exp=n_exp)
+        doe._add_linking_constraints(1, n_exp, [self._hour_budget_rule])
+        points, diag = doe._lhs_initialize_experiments(
+            lhs_n_samples=lhs_n_samples, lhs_seed=lhs_seed, n_exp=n_exp
+        )
+        self.assertTrue(diag["linking_feasible"])
+        self.assertLessEqual(sum(pt[0] for pt in points), 8)
+
+        # brute force over the same candidate hours
+        exp_block = doe.model.param_scenario_blocks[0].exp_blocks[0]
+        hour = doe._get_experiment_input_vars(exp_block)[0]
+        rng = np.random.default_rng(lhs_seed)
+        from scipy.stats.qmc import LatinHypercube
+
+        sampler = LatinHypercube(d=1, seed=int(rng.integers(0, 2**31)))
+        hours = hour.lb + sampler.random(n=lhs_n_samples).flatten() * (
+            hour.ub - hour.lb
+        )
+        fims = [doe._compute_fim_at_point_no_prior(0, [h]) for h in hours]
+        best_obj, best_pair = max(
+            (doe._evaluate_objective_from_fim(fims[i] + fims[j]), (hours[i], hours[j]))
+            for i, j in combinations(range(lhs_n_samples), 2)
+            if hours[i] + hours[j] <= 8
+        )
+        self.assertAlmostEqual(diag["best_obj"], best_obj, places=8)
+        self.assertStructuredAlmostEqual(
+            sorted(pt[0] for pt in points), sorted(best_pair), abstol=1e-10
+        )
+
+    def test_lhs_initialize_experiments_linking_fallbacks(self):
+        n_exp = 2
+
+        # No combination can satisfy sum(hour) <= 1.5 (each hour >= 1): the
+        # best unconstrained combination is used, with a warning.
+        def _infeasible(b, exps):
+            b.budget = pyo.Constraint(expr=sum(e.hour for e in exps) <= 1.5)
+
+        doe = self._make_template_doe("determinant")
+        self._build_template_model_for_multi_experiment(doe, n_exp=n_exp)
+        doe._add_linking_constraints(1, n_exp, [_infeasible])
+        with self.assertLogs("pyomo.contrib.doe.doe", level="WARNING") as cm:
+            points, diag = doe._lhs_initialize_experiments(
+                lhs_n_samples=4, lhs_seed=5, n_exp=n_exp
+            )
+        self.assertTrue(any("no combination" in msg for msg in cm.output))
+        self.assertFalse(diag["linking_feasible"])
+        self.assertEqual(len(points), n_exp)
+
+        # A constraint on a state variable cannot be screened.
+        def _on_state(b, exps):
+            b.total_y = pyo.Constraint(expr=sum(e.y for e in exps) <= 25)
+
+        doe = self._make_template_doe("determinant")
+        self._build_template_model_for_multi_experiment(doe, n_exp=n_exp)
+        doe._add_linking_constraints(1, n_exp, [_on_state])
+        with self.assertLogs("pyomo.contrib.doe.doe", level="WARNING") as cm:
+            self.assertIsNone(doe._make_lhs_linking_check(n_exp))
+        self.assertTrue(any("not experiment inputs" in msg for msg in cm.output))
 
 
 if __name__ == "__main__":

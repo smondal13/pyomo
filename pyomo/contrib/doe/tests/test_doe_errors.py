@@ -1147,6 +1147,151 @@ class TestDoEErrorsRequiringSolver(unittest.TestCase):
         ):
             doe_obj.optimize_experiments(n_exp=2)
 
+    def _linking_doe(self, experiments):
+        return DesignOfExperiments(
+            experiment=experiments,
+            objective_option="pseudo_trace",
+            step=1e-2,
+            solver=make_ipopt_solver(),
+        )
+
+    def _two_input_doe(self, sym_break_flag=0):
+        """DoE object with two experiments (hours 2 and 4) that have the
+        inputs ``hour`` and ``temp``. ``sym_break_flag=1`` marks ``hour`` in
+        ``sym_break_cons``."""
+        return self._linking_doe(
+            [
+                RooneyBieglerMultiInputExperimentFlag(
+                    hour=hour, sym_break_flag=sym_break_flag
+                )
+                for hour in (2.0, 4.0)
+            ]
+        )
+
+    @staticmethod
+    def _equal_in_all_experiments(*names):
+        """Linking rule that sets the named inputs equal in all experiments."""
+
+        def rule(b, exps):
+            b.equal = pyo.Constraint(pyo.Any)
+            for name in names:
+                for k in range(1, len(exps)):
+                    b.equal[name, k] = getattr(exps[k], name) == getattr(exps[0], name)
+
+        return rule
+
+    def test_optimize_experiments_linking_constraints_argument_type(self):
+        # Tests that ``linking_constraints`` accepts only callables.
+        doe_obj = self._linking_doe([RooneyBieglerMultiExperiment(hour=2.0, y=10.0)])
+        for bad in ("budget", 5, [lambda b, exps: None, "budget"]):
+            with self.assertRaisesRegex(
+                ValueError, "``linking_constraints`` must be None, a callable"
+            ):
+                doe_obj.optimize_experiments(n_exp=2, linking_constraints=bad)
+
+    def test_optimize_experiments_symmetry_breaking_argument_type(self):
+        # Tests that ``symmetry_breaking`` accepts only True or False.
+        doe_obj = self._linking_doe([RooneyBieglerMultiExperiment(hour=2.0, y=10.0)])
+        for bad in ("hour", 1, None):
+            with self.assertRaisesRegex(
+                ValueError, "``symmetry_breaking`` must be True or False"
+            ):
+                doe_obj.optimize_experiments(n_exp=2, symmetry_breaking=bad)
+
+    def test_optimize_experiments_sym_break_var_cannot_be_linked_equal(self):
+        # Tests that the variable marked in ``sym_break_cons`` cannot be set
+        # equal in two experiments by a linking constraint, however the
+        # equality is written.
+        def scaled(b, exps):
+            b.equal = pyo.Constraint(expr=3 * exps[0].hour - 3 * exps[1].hour == 0)
+
+        for rule in (self._equal_in_all_experiments("hour"), scaled):
+            doe_obj = self._two_input_doe(sym_break_flag=1)
+            with self.assertRaisesRegex(
+                ValueError,
+                "Variable 'hour' is selected in ``sym_break_cons``, but a "
+                "linking constraint sets it equal in two experiments",
+            ):
+                doe_obj.optimize_experiments(linking_constraints=rule)
+
+        # an equality on another input, or no ordering at all, is accepted
+        doe_obj = self._two_input_doe(sym_break_flag=1)
+        doe_obj.optimize_experiments(
+            linking_constraints=self._equal_in_all_experiments("temp")
+        )
+        self.assertEqual(
+            doe_obj.results["experiment_ordering"],
+            {"enabled": True, "design_variable": "hour", "chosen_by": "user"},
+        )
+        doe_obj = self._two_input_doe(sym_break_flag=1)
+        doe_obj.optimize_experiments(
+            linking_constraints=self._equal_in_all_experiments("hour"),
+            symmetry_breaking=False,
+        )
+        self.assertEqual(
+            doe_obj.results["experiment_ordering"],
+            {"enabled": False, "design_variable": None, "chosen_by": None},
+        )
+
+    def test_optimize_experiments_all_inputs_linked_equal_skips_symmetry(self):
+        # Tests that no ordering constraints are added when the linking
+        # constraints set every input equal in the experiments.
+        doe_obj = self._two_input_doe()
+        with self.assertLogs("pyomo.contrib.doe.doe", level="WARNING") as cm:
+            doe_obj.optimize_experiments(
+                linking_constraints=self._equal_in_all_experiments("hour", "temp")
+            )
+        self.assertTrue(
+            any("no symmetry breaking constraints were added" in m for m in cm.output)
+        )
+        scenario_block = doe_obj.model.param_scenario_blocks[0]
+        self.assertIsNone(scenario_block.component("symmetry_breaking_s0_exp1"))
+        self.assertEqual(
+            doe_obj.results["experiment_ordering"],
+            {"enabled": True, "design_variable": None, "chosen_by": None},
+        )
+        self.assertEqual(len(scenario_block.linking_cons.equal), 2)
+
+    def test_get_inputs_linked_equal(self):
+        # Tests which linking constraints are recognized as setting an
+        # input equal in two experiments, also when the inputs are fixed.
+        def rule(b, exps):
+            b.same_temp = pyo.Constraint(expr=2 * exps[0].temp == 2 * exps[1].temp)
+            # not an equality between the same input of two experiments
+            b.offset = pyo.Constraint(expr=exps[1].hour == exps[0].hour + 1)
+            b.ordered = pyo.Constraint(expr=exps[0].hour <= exps[1].hour)
+
+        doe_obj = self._two_input_doe()
+        doe_obj.optimize_experiments(linking_constraints=rule)
+        self.assertEqual(
+            doe_obj.results["experiment_ordering"]["design_variable"], "hour"
+        )
+
+        scenario_block = doe_obj.model.param_scenario_blocks[0]
+        exps = [scenario_block.exp_blocks[k].fd_scenario_blocks[0] for k in range(2)]
+        inputs = [exps[0].hour, exps[0].temp, exps[1].hour, exps[1].temp]
+        for fixed in (False, True):
+            for var in inputs:
+                var.fixed = fixed
+            found = doe_obj._get_inputs_linked_equal(n_exp=2)
+            self.assertEqual([var.local_name for var in found], ["temp"])
+            self.assertIs(list(found)[0], exps[0].temp)
+            self.assertEqual([var.fixed for var in inputs], [fixed] * 4)
+
+        # without linking constraints nothing is found
+        doe_obj = self._two_input_doe()
+        doe_obj.optimize_experiments()
+        self.assertEqual(len(doe_obj._get_inputs_linked_equal(n_exp=2)), 0)
+
+    def test_optimize_experiments_linking_callback_without_constraints_warns(self):
+        # Tests that a callback that adds nothing is reported.
+        doe_obj = self._linking_doe([RooneyBieglerMultiExperiment(hour=2.0, y=10.0)])
+        with self.assertLogs("pyomo.contrib.doe.doe", level="WARNING") as cm:
+            doe_obj.optimize_experiments(
+                n_exp=2, linking_constraints=lambda b, exps: None
+            )
+        self.assertTrue(any("none were added to the model" in m for m in cm.output))
+
     def test_optimize_experiments_symmetry_mapping_failure_raises(self):
         # Tests that failure to map symmetry variable across experiment blocks raises.
         doe_obj = DesignOfExperiments(
