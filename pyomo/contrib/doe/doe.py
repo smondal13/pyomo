@@ -124,6 +124,9 @@ class DesignOfExperiments:
             ObjectiveLib.log_minimum_eigenvalue,
         }
     )
+    # Algebraic E-optimality starts the eigenvalue bound t this fraction below
+    # the smallest eigenvalue, so that FIM - t*I has pivots away from zero.
+    _MIN_EIG_INITIAL_GAP_FRACTION = 0.1
     _FINITE_DIFFERENCE_GRADIENTS = frozenset(
         {GradientMethod.forward, GradientMethod.central, GradientMethod.backward}
     )
@@ -149,6 +152,7 @@ class DesignOfExperiments:
         logger_level=logging.WARNING,
         improve_cholesky_roundoff_error=False,
         _Cholesky_option=True,
+        min_eig_eigenbasis=True,
         _only_compute_fim_lower=True,
         gradient_method=None,
         grey_box_fim_formulation="fim",
@@ -205,8 +209,13 @@ class DesignOfExperiments:
             - ``minimum_eigenvalue`` (for E-optimality),
             - ``log_minimum_eigenvalue`` (for natural-log E-optimality), or
             - ``condition_number`` (for ME-optimality)
-            Note: E-optimality and ME-optimality are only supported when using the
-            grey box objective (i.e., ``use_grey_box_objective`` is True)
+            Note: ME-optimality is only supported when using the grey box
+            objective (i.e., ``use_grey_box_objective`` is True). E-optimality
+            (``minimum_eigenvalue``) is supported with the grey box objective
+            and, in ``optimize_experiments()`` only, without it: there it is
+            written algebraically as "maximize t subject to
+            Q^T FIM Q - t*I = L D L^T, D > 0" (Q: see ``min_eig_eigenbasis``),
+            which stays smooth where the smallest eigenvalue is repeated.
             default: ``determinant``
         use_grey_box_objective:
             Boolean of whether or not to use the grey-box version of the objective
@@ -261,6 +270,15 @@ class DesignOfExperiments:
             apply M[i,i] >= L[i,j]^2. Where, M is the FIM and L is the lower triangular matrix
             from Cholesky factorization. If the round-off error is not significant, this
             option can be turned off to improve performance by skipping this constraint.
+        min_eig_eigenbasis:
+            Only for the algebraic ``minimum_eigenvalue`` objective of
+            ``optimize_experiments()``. If True (default), the factorization
+            ``Q^T FIM Q - t*I = L D L^T`` uses the eigenvectors of the starting
+            FIM as ``Q``; if False, ``Q`` is the identity. The optimum is the
+            same; the conditioning of the solve differs. The eigenvector basis
+            helped when many eigenvalues are close to the smallest one (joint
+            design of many experiments), the identity when one experiment is
+            added to a large prior FIM.
         _Cholesky_option:
             Boolean value of whether or not to use the cholesky factorization to
             compute the determinant for the D-optimality criteria. This parameter
@@ -394,6 +412,7 @@ class DesignOfExperiments:
 
         # Set the private options if passed (only developers should pass these)
         self.Cholesky_option = _Cholesky_option
+        self.min_eig_eigenbasis = bool(min_eig_eigenbasis)
         self.only_compute_fim_lower = _only_compute_fim_lower
 
         # To improve round-off error in Cholesky-based objectives
@@ -556,6 +575,42 @@ class DesignOfExperiments:
         param_list = list(parameter_names)
         L_vals = None
         fim_inv_vals = None
+
+        if hasattr(block, "min_eig"):
+            # Algebraic E-optimality: Q^T FIM Q - min_eig * I = L D L^T.
+            # With min_eig_eigenbasis, Q is set here to the eigenvectors of
+            # the current FIM, so the factorization starts at L = I with the
+            # pivots D equal to the eigenvalue gaps; otherwise Q = I.
+            # min_eig starts strictly below the smallest eigenvalue so that
+            # the pivots are an interior point.
+            n_par = len(param_list)
+            fim_sym = 0.5 * (fim_np + fim_np.T)
+            eigvals, eigvecs = np.linalg.eigh(fim_sym)
+            rotation = eigvecs if hasattr(block, "rotation") else np.eye(n_par)
+            lam_min = float(eigvals[0])
+            gap = self._MIN_EIG_INITIAL_GAP_FRACTION * abs(lam_min)
+            if gap <= 0.0:
+                gap = _SMALL_TOLERANCE_DEFINITENESS
+            rotated = rotation.T @ fim_sym @ rotation
+            while True:
+                try:
+                    chol = np.linalg.cholesky(
+                        rotated - (lam_min - gap) * np.eye(n_par)
+                    )
+                    break
+                except np.linalg.LinAlgError:
+                    # round-off left the shifted matrix indefinite
+                    gap *= 2.0
+            block.min_eig.set_value(lam_min - gap)
+            pivots = np.diag(chol) ** 2
+            unit_L = chol / np.diag(chol)
+            for i, p in enumerate(param_list):
+                block.pivot[p].set_value(float(pivots[i]))
+                for j, q in enumerate(param_list):
+                    if hasattr(block, "rotation"):
+                        block.rotation[p, q].set_value(float(rotation[i, j]))
+                    block.L[p, q].set_value(float(unit_L[i, j]) if i >= j else 0.0)
+            return
 
         if any(hasattr(block, attr) for attr in ("L", "L_inv", "fim_inv", "cov_trace")):
             fim_pd, _ = regularize_fim_for_cholesky(fim_np)
@@ -2064,6 +2119,77 @@ class DesignOfExperiments:
                 )
             else:
                 return pyo.Constraint.Skip
+
+        return rule
+
+    @staticmethod
+    def _make_shifted_ldl_rule(
+        fim_expr, L_expr, pivot_expr, shift, rotation, parameter_names
+    ):
+        """
+        Return a constraint rule that enforces
+        ``Q^T * fim_expr * Q - shift * I = L_expr * diag(pivot_expr) * L_expr^T``
+        on the lower-triangular portion defined by ``parameter_names``, with
+        ``L_expr`` unit lower triangular (root-free Cholesky factorization)
+        and ``Q = rotation`` a constant orthogonal matrix.
+
+        With positive pivots this holds only if ``fim_expr - shift * I`` is
+        positive definite, i.e. if ``shift`` is below the smallest eigenvalue
+        of ``fim_expr``. Maximizing ``shift`` is therefore E-optimality,
+        written with smooth constraints: unlike the smallest eigenvalue
+        itself, they stay differentiable where the smallest eigenvalue is
+        repeated. The pivots go to their lower bound at the optimum; they
+        enter linearly (not as a squared Cholesky diagonal), so the bound
+        acts as an ordinary interior-point bound.
+
+        ``Q`` does not change the eigenvalues. It is a preconditioner: with
+        the eigenvectors of the starting FIM the factorization starts at
+        ``L = I`` and stays near it, whereas in the original basis the
+        trailing pivots are small and the entries of ``L`` large whenever
+        several eigenvalues are close to ``shift``.
+
+        Parameters
+        ----------
+        fim_expr : Var-like
+            Indexed by ``(p, q)``; usually ``scenario.total_fim``. Only its
+            lower triangle is used.
+        L_expr : Var-like
+            Indexed by ``(p, q)``; unit lower-triangular factor of the
+            shifted matrix (diagonal fixed at 1).
+        pivot_expr : Var-like
+            Indexed by ``p``; the pivots of the factorization.
+        shift : Var-like
+            Scalar lower bound on the smallest eigenvalue.
+        rotation : Param-like or None
+            Indexed by ``(p, q)``; column ``q`` is the q-th basis vector.
+            None for the identity, which keeps the constraints sparse.
+        parameter_names : Set
+            Pyomo Set listing the parameter indices in order.
+        """
+        names = list(parameter_names)
+
+        def fim_sym(a, b):
+            # lower triangle only: the upper one may be fixed at zero
+            return fim_expr[a, b] if names.index(a) >= names.index(b) else fim_expr[b, a]
+
+        def rule(_b, p, q):
+            p_idx = names.index(p)
+            q_idx = names.index(q)
+            if p_idx < q_idx:
+                return pyo.Constraint.Skip
+            if rotation is None:
+                rotated = fim_sym(p, q)
+            else:
+                rotated = sum(
+                    rotation[a, p] * fim_sym(a, b) * rotation[b, q]
+                    for a in names
+                    for b in names
+                )
+            lhs = rotated - shift if p_idx == q_idx else rotated
+            return lhs == sum(
+                L_expr[p, names[k]] * pivot_expr[names[k]] * L_expr[q, names[k]]
+                for k in range(q_idx + 1)
+            )
 
         return rule
 
@@ -4013,6 +4139,8 @@ class DesignOfExperiments:
             ObjectiveLib.minimum_eigenvalue,
             ObjectiveLib.condition_number,
         ]:
+            # The algebraic (shifted LDL^T) minimum_eigenvalue objective is
+            # implemented in optimize_experiments() only.
             raise ValueError(
                 f"objective_option='{self.objective_option.value}' requires "
                 "use_grey_box_objective=True."
@@ -4281,10 +4409,10 @@ class DesignOfExperiments:
                 )
             self._grey_box_output_name()
         else:
-            if self.objective_option in [
-                ObjectiveLib.minimum_eigenvalue,
-                ObjectiveLib.condition_number,
-            ]:
+            if self.objective_option == ObjectiveLib.condition_number or (
+                self.objective_option == ObjectiveLib.minimum_eigenvalue
+                and not self.Cholesky_option
+            ):
                 raise ValueError(
                     f"objective_option='{self.objective_option.value}' requires "
                     "use_grey_box_objective=True."
@@ -4293,6 +4421,7 @@ class DesignOfExperiments:
                 ObjectiveLib.determinant,
                 ObjectiveLib.trace,
                 ObjectiveLib.pseudo_trace,
+                ObjectiveLib.minimum_eigenvalue,
                 ObjectiveLib.zero,
             ]:
                 raise DeveloperError(
@@ -4406,6 +4535,57 @@ class DesignOfExperiments:
                 )
                 scenario.obj_cons.cholesky_cons = pyo.Constraint(
                     parameter_names, parameter_names, rule=cholesky_rule
+                )
+
+            elif (
+                self.Cholesky_option
+                and self.objective_option == ObjectiveLib.minimum_eigenvalue
+            ):
+                # Algebraic E-optimality: maximize min_eig subject to
+                # Q^T total_fim Q - min_eig * I = L diag(pivot) L^T with L unit
+                # lower triangular and positive pivots (see
+                # _make_shifted_ldl_rule). Q is a constant orthogonal matrix,
+                # set at initialization: the eigenvectors of the starting FIM
+                # (min_eig_eigenbasis) or the identity.
+                scenario.obj_cons = pyo.Block()
+                if self.min_eig_eigenbasis:
+                    scenario.obj_cons.rotation = pyo.Param(
+                        parameter_names,
+                        parameter_names,
+                        mutable=True,
+                        initialize=lambda _m, p, q: 1.0 if p == q else 0.0,
+                    )
+                scenario.obj_cons.L = pyo.Var(parameter_names, parameter_names)
+                scenario.obj_cons.pivot = pyo.Var(parameter_names)
+                scenario.obj_cons.min_eig = pyo.Var()
+
+                for i, p in enumerate(parameter_names):
+                    # Lower bound on the pivots: the square of the bound on
+                    # the diagonal of a Cholesky factor
+                    if self.L_diagonal_lower_bound:
+                        scenario.obj_cons.pivot[p].setlb(
+                            self.L_diagonal_lower_bound**2
+                        )
+                    for j, q in enumerate(parameter_names):
+                        if i < j:
+                            scenario.obj_cons.L[p, q].fix(0.0)
+                        elif i == j:
+                            scenario.obj_cons.L[p, q].fix(1.0)
+
+                shifted_ldl_rule = self._make_shifted_ldl_rule(
+                    scenario.total_fim,
+                    scenario.obj_cons.L,
+                    scenario.obj_cons.pivot,
+                    scenario.obj_cons.min_eig,
+                    (
+                        scenario.obj_cons.rotation
+                        if self.min_eig_eigenbasis
+                        else None
+                    ),
+                    parameter_names,
+                )
+                scenario.obj_cons.cholesky_cons = pyo.Constraint(
+                    parameter_names, parameter_names, rule=shifted_ldl_rule
                 )
 
             elif self.Cholesky_option and self.objective_option == ObjectiveLib.trace:
@@ -4578,6 +4758,19 @@ class DesignOfExperiments:
                         model.param_scenario_blocks[s].obj_cons.pseudo_trace
                         + _SMALL_TOLERANCE_DEFINITENESS  # to avoid log(0)
                     )
+                    for s in range(n_scenarios)
+                ),
+                sense=pyo.maximize,
+            )
+
+        elif (
+            self.Cholesky_option
+            and self.objective_option == ObjectiveLib.minimum_eigenvalue
+        ):
+            model.objective = pyo.Objective(
+                expr=sum(
+                    scenario_weights[s]
+                    * model.param_scenario_blocks[s].obj_cons.min_eig
                     for s in range(n_scenarios)
                 ),
                 sense=pyo.maximize,

@@ -1446,6 +1446,61 @@ class TestOptimizeExperimentsAlgorithm(unittest.TestCase):
             scenario["quality_metrics"]["log10_a_opt"], -2.2347, places=3
         )
 
+    def _check_algebraic_minimum_eigenvalue(self, eigenbasis):
+        # Tests the algebraic E-optimality objective (no grey box):
+        # maximize t subject to Q^T FIM Q - t*I = L D L^T with positive pivots D.
+        # Expected design and value: the best pair of a 91 x 91 grid of hours
+        # (smallest eigenvalue 88.7928 at hours 1 and 10).
+        exp_list = [
+            RooneyBieglerMultiExperiment(hour=3.0, y=8.3),
+            RooneyBieglerMultiExperiment(hour=8.0, y=10.3),
+        ]
+        doe = DesignOfExperiments(
+            experiment=exp_list,
+            objective_option="minimum_eigenvalue",
+            step=1e-2,
+            solver=make_ipopt_solver(),
+            min_eig_eigenbasis=eigenbasis,
+        )
+        doe.optimize_experiments()
+
+        scenario = _optimize_experiments_param_scenario(doe.results)
+        got_hours = sorted(exp["design"][0] for exp in scenario["experiments"])
+        self.assertStructuredAlmostEqual(got_hours, [1.0, 10.0], abstol=1e-3)
+        self.assertAlmostEqual(
+            scenario["quality_metrics"]["log10_e_opt"], 1.94838, places=3
+        )
+
+        # The bound t is tight, and the factorization reproduces FIM - t*I
+        obj_cons = doe.model.param_scenario_blocks[0].obj_cons
+        names = list(doe.model.param_scenario_blocks[0].exp_blocks[0].parameter_names)
+        total_fim = np.array(scenario["total_fim"])
+        t = pyo.value(obj_cons.min_eig)
+        self.assertAlmostEqual(t, np.linalg.eigvalsh(total_fim)[0], places=4)
+        L = np.array([[pyo.value(obj_cons.L[p, q]) for q in names] for p in names])
+        D = np.diag([pyo.value(obj_cons.pivot[p]) for p in names])
+        self.assertTrue(np.all(np.diag(D) > 0))
+        # The rotation exists only for the eigenvector basis
+        self.assertEqual(hasattr(obj_cons, "rotation"), eigenbasis)
+        if eigenbasis:
+            Q = np.array(
+                [[pyo.value(obj_cons.rotation[p, q]) for q in names] for p in names]
+            )
+            self.assertTrue(np.allclose(Q.T @ Q, np.eye(len(names)), atol=1e-10))
+        else:
+            Q = np.eye(len(names))
+        self.assertTrue(
+            np.allclose(
+                L @ D @ L.T, Q.T @ total_fim @ Q - t * np.eye(len(names)), atol=1e-5
+            )
+        )
+
+    def test_optimize_experiments_algebraic_minimum_eigenvalue_expected_values(self):
+        self._check_algebraic_minimum_eigenvalue(eigenbasis=True)
+
+    def test_optimize_experiments_algebraic_minimum_eigenvalue_identity_basis(self):
+        self._check_algebraic_minimum_eigenvalue(eigenbasis=False)
+
     def test_optimize_experiments_prior_fim_aggregation_non_lhs_template_mode(self):
         # Tests that total FIM equals sum(experiment FIMs) + prior in template mode.
         prior_fim = np.array([[2.0, 0.1], [0.1, 1.5]])

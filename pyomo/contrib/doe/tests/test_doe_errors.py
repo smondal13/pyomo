@@ -985,19 +985,22 @@ class TestDoEErrorsRequiringSolver(unittest.TestCase):
         not parameterized_available, "The 'parameterized' package is not available"
     )
     @parameterized.parameterized.expand(
-        [("minimum_eigenvalue",), ("condition_number",)]
+        [("minimum_eigenvalue", False), ("condition_number", True)]
     )
     def test_optimize_experiments_non_greybox_rejects_e_and_me_objectives(
-        self, objective_option
+        self, objective_option, cholesky_option
     ):
-        # E-opt and ME-opt require the greybox objective path in
-        # optimize_experiments(); the standard algebraic multi-experiment build
-        # should fail fast with a user-facing validation error instead.
+        # ME-opt requires the greybox objective path in optimize_experiments(),
+        # and so does E-opt when the Cholesky option is off (the algebraic
+        # E-opt objective is a shifted LDL^T factorization); the standard
+        # algebraic multi-experiment build should fail fast with a user-facing
+        # validation error instead.
         doe_obj = DesignOfExperiments(
             experiment=[RooneyBieglerMultiExperiment(hour=2.0, y=10.0)],
             objective_option=objective_option,
             step=1e-2,
             solver=make_ipopt_solver(),
+            _Cholesky_option=cholesky_option,
         )
 
         with self.assertRaisesRegex(
