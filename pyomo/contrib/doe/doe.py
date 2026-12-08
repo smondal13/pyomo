@@ -209,13 +209,15 @@ class DesignOfExperiments:
             - ``minimum_eigenvalue`` (for E-optimality),
             - ``log_minimum_eigenvalue`` (for natural-log E-optimality), or
             - ``condition_number`` (for ME-optimality)
-            Note: ME-optimality is only supported when using the grey box
-            objective (i.e., ``use_grey_box_objective`` is True). E-optimality
-            (``minimum_eigenvalue``) is supported with the grey box objective
-            and, in ``optimize_experiments()`` only, without it: there it is
+            Note: E-optimality (``minimum_eigenvalue``) and ME-optimality
+            (``condition_number``) are supported with the grey box objective
+            (``use_grey_box_objective`` is True) and, in
+            ``optimize_experiments()`` only, without it. There E-optimality is
             written algebraically as "maximize t subject to
             Q^T FIM Q - t*I = L D L^T, D > 0" (Q: see ``min_eig_eigenbasis``),
-            which stays smooth where the smallest eigenvalue is repeated.
+            which stays smooth where the smallest eigenvalue is repeated, and
+            ME-optimality as "minimize log(s) - log(t)" subject to the same
+            constraints and "s*I - Q^T FIM Q = L' D' L'^T, D' > 0".
             default: ``determinant``
         use_grey_box_objective:
             Boolean of whether or not to use the grey-box version of the objective
@@ -610,6 +612,30 @@ class DesignOfExperiments:
                     if hasattr(block, "rotation"):
                         block.rotation[p, q].set_value(float(rotation[i, j]))
                     block.L[p, q].set_value(float(unit_L[i, j]) if i >= j else 0.0)
+            if hasattr(block, "max_eig"):
+                # Algebraic ME-optimality: max_eig * I - Q^T FIM Q = L D L^T,
+                # started strictly above the largest eigenvalue.
+                lam_max = float(eigvals[-1])
+                gap = self._MIN_EIG_INITIAL_GAP_FRACTION * abs(lam_max)
+                if gap <= 0.0:
+                    gap = _SMALL_TOLERANCE_DEFINITENESS
+                while True:
+                    try:
+                        chol = np.linalg.cholesky(
+                            (lam_max + gap) * np.eye(n_par) - rotated
+                        )
+                        break
+                    except np.linalg.LinAlgError:
+                        gap *= 2.0
+                block.max_eig.set_value(lam_max + gap)
+                pivots = np.diag(chol) ** 2
+                unit_L = chol / np.diag(chol)
+                for i, p in enumerate(param_list):
+                    block.pivot_max[p].set_value(float(pivots[i]))
+                    for j, q in enumerate(param_list):
+                        block.L_max[p, q].set_value(
+                            float(unit_L[i, j]) if i >= j else 0.0
+                        )
             return
 
         if any(hasattr(block, attr) for attr in ("L", "L_inv", "fim_inv", "cov_trace")):
@@ -2124,7 +2150,7 @@ class DesignOfExperiments:
 
     @staticmethod
     def _make_shifted_ldl_rule(
-        fim_expr, L_expr, pivot_expr, shift, rotation, parameter_names
+        fim_expr, L_expr, pivot_expr, shift, rotation, parameter_names, upper=False
     ):
         """
         Return a constraint rule that enforces
@@ -2165,6 +2191,11 @@ class DesignOfExperiments:
             None for the identity, which keeps the constraints sparse.
         parameter_names : Set
             Pyomo Set listing the parameter indices in order.
+        upper : bool
+            If True, the rule enforces
+            ``shift * I - Q^T * fim_expr * Q = L_expr * diag(pivot_expr) * L_expr^T``
+            instead, so that ``shift`` is above the largest eigenvalue of
+            ``fim_expr`` (used by the algebraic condition number objective).
         """
         names = list(parameter_names)
 
@@ -2185,7 +2216,10 @@ class DesignOfExperiments:
                     for a in names
                     for b in names
                 )
-            lhs = rotated - shift if p_idx == q_idx else rotated
+            if upper:
+                lhs = shift - rotated if p_idx == q_idx else -rotated
+            else:
+                lhs = rotated - shift if p_idx == q_idx else rotated
             return lhs == sum(
                 L_expr[p, names[k]] * pivot_expr[names[k]] * L_expr[q, names[k]]
                 for k in range(q_idx + 1)
@@ -4409,8 +4443,9 @@ class DesignOfExperiments:
                 )
             self._grey_box_output_name()
         else:
-            if self.objective_option == ObjectiveLib.condition_number or (
-                self.objective_option == ObjectiveLib.minimum_eigenvalue
+            if (
+                self.objective_option
+                in (ObjectiveLib.minimum_eigenvalue, ObjectiveLib.condition_number)
                 and not self.Cholesky_option
             ):
                 raise ValueError(
@@ -4422,6 +4457,7 @@ class DesignOfExperiments:
                 ObjectiveLib.trace,
                 ObjectiveLib.pseudo_trace,
                 ObjectiveLib.minimum_eigenvalue,
+                ObjectiveLib.condition_number,
                 ObjectiveLib.zero,
             ]:
                 raise DeveloperError(
@@ -4537,9 +4573,9 @@ class DesignOfExperiments:
                     parameter_names, parameter_names, rule=cholesky_rule
                 )
 
-            elif (
-                self.Cholesky_option
-                and self.objective_option == ObjectiveLib.minimum_eigenvalue
+            elif self.Cholesky_option and self.objective_option in (
+                ObjectiveLib.minimum_eigenvalue,
+                ObjectiveLib.condition_number,
             ):
                 # Algebraic E-optimality: maximize min_eig subject to
                 # Q^T total_fim Q - min_eig * I = L diag(pivot) L^T with L unit
@@ -4587,6 +4623,46 @@ class DesignOfExperiments:
                 scenario.obj_cons.cholesky_cons = pyo.Constraint(
                     parameter_names, parameter_names, rule=shifted_ldl_rule
                 )
+
+                if self.objective_option == ObjectiveLib.condition_number:
+                    # Algebraic ME-optimality: minimize
+                    # log(max_eig) - log(min_eig) with min_eig below the
+                    # smallest eigenvalue (constraints above) and max_eig
+                    # above the largest one:
+                    # max_eig * I - Q^T total_fim Q = L_max diag(pivot_max) L_max^T
+                    # with the same Q, L_max unit lower triangular and
+                    # positive pivots.
+                    scenario.obj_cons.min_eig.setlb(small_number)
+                    scenario.obj_cons.L_max = pyo.Var(parameter_names, parameter_names)
+                    scenario.obj_cons.pivot_max = pyo.Var(parameter_names)
+                    scenario.obj_cons.max_eig = pyo.Var(bounds=(small_number, None))
+                    for i, p in enumerate(parameter_names):
+                        if self.L_diagonal_lower_bound:
+                            scenario.obj_cons.pivot_max[p].setlb(
+                                self.L_diagonal_lower_bound**2
+                            )
+                        for j, q in enumerate(parameter_names):
+                            if i < j:
+                                scenario.obj_cons.L_max[p, q].fix(0.0)
+                            elif i == j:
+                                scenario.obj_cons.L_max[p, q].fix(1.0)
+                    scenario.obj_cons.max_cholesky_cons = pyo.Constraint(
+                        parameter_names,
+                        parameter_names,
+                        rule=self._make_shifted_ldl_rule(
+                            scenario.total_fim,
+                            scenario.obj_cons.L_max,
+                            scenario.obj_cons.pivot_max,
+                            scenario.obj_cons.max_eig,
+                            (
+                                scenario.obj_cons.rotation
+                                if self.min_eig_eigenbasis
+                                else None
+                            ),
+                            parameter_names,
+                            upper=True,
+                        ),
+                    )
 
             elif self.Cholesky_option and self.objective_option == ObjectiveLib.trace:
                 scenario.obj_cons = pyo.Block()
@@ -4774,6 +4850,23 @@ class DesignOfExperiments:
                     for s in range(n_scenarios)
                 ),
                 sense=pyo.maximize,
+            )
+
+        elif (
+            self.Cholesky_option
+            and self.objective_option == ObjectiveLib.condition_number
+        ):
+            # log of the condition number bound max_eig / min_eig
+            model.objective = pyo.Objective(
+                expr=sum(
+                    scenario_weights[s]
+                    * (
+                        pyo.log(model.param_scenario_blocks[s].obj_cons.max_eig)
+                        - pyo.log(model.param_scenario_blocks[s].obj_cons.min_eig)
+                    )
+                    for s in range(n_scenarios)
+                ),
+                sense=pyo.minimize,
             )
 
         elif self.objective_option == ObjectiveLib.zero:
